@@ -411,7 +411,9 @@ static bool gn28l96_blob_matches(int fd, const uint8_t blob[1024])
 	    memcmp(p80 + 0x00, blob + 0x200, 14U) != 0 ||
 	    memcmp(p80 + 0x1a, blob + 0x21a, 7U) != 0 ||
 	    memcmp(p80 + 0x22, blob + 0x222, 4U) != 0 ||
-	    memcmp(p80 + 0x27, blob + 0x227, 9U) != 0)
+	    /* 0xa7 is not reliably writable on GN28L97 (always reads 0),
+	     * so compare from 0xa8 instead of failing the idempotency check. */
+	    memcmp(p80 + 0x28, blob + 0x228, 8U) != 0)
 		return false;
 	if (gn28l96_select_page(fd, 0x81U, 5000U) != 0 ||
 	    i2c_reg_read(fd, 0x51U, 0x8cU, p81, sizeof(p81)) != 0 ||
@@ -1299,11 +1301,15 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 			return 0;
 		}
 
-		/* 1. GN28L97 accepts the four password bytes in a single write. */
+		/* 1. Unlock password registers one-by-one (0x7b..0x7e = 0xff).
+		 *    A single 5-byte burst write is unreliable on GN28L97 after
+		 *    cold power-on/reset and can leave LUT writes ignored.
+		 */
 		if (is_gn28l97) {
-			uint8_t password[] = { 0x7bU, 0xffU, 0xffU, 0xffU, 0xffU };
-
-			ret = i2c_write_delay(fd, 0x51U, password, sizeof(password), 200000U);
+			for (r = 0x7b; r <= 0x7e && !ret; r++)
+				ret = i2c_write_reg_delay(fd, 0x51U,
+							  (uint8_t)r,
+							  0xffU, 3000U);
 		} else {
 			for (r = 0; r < 5 && !ret; r++)
 				ret = i2c_write_reg_delay(fd, 0x51U,
@@ -1469,8 +1475,47 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 			}
 		}
 		if (!ret && is_gn28l97 && !gn28l97_luts_match(fd, blob)) {
-			fprintf(stderr, "zte-ponctl: GN28L97 Bias/APD LUT readback mismatch\n");
-			ret = -EIO;
+			for (int attempt = 0; attempt < 2 &&
+					       !gn28l97_luts_match(fd, blob); attempt++) {
+				uint8_t cur6e = 0;
+
+				fprintf(stderr, "zte-ponctl: GN28L97 LUT readback mismatch, retrying (%d/2)\n",
+					attempt + 1);
+				for (r = 0x7b; r <= 0x7e && !ret; r++)
+					ret = i2c_write_reg_delay(fd, 0x51U,
+								  (uint8_t)r,
+								  0xffU, 3000U);
+				if (!ret)
+					ret = gn28l96_select_page(fd, 0x82U, 5000U);
+				for (r = 0x80; r <= 0xff && !ret; r++)
+					ret = i2c_write_reg_delay(fd, 0x51U,
+								  (uint8_t)r,
+								  blob[0x300 + (r - 0x80)], 3000U);
+				if (!ret)
+					ret = gn28l96_select_page(fd, 0x83U, 5000U);
+				for (r = 0x80; r <= 0xff && !ret; r++) {
+					if (r < 0xc0 && ((r & 1) == 0))
+						continue;
+					ret = i2c_write_reg_delay(fd, 0x51U,
+								  (uint8_t)r,
+								  blob[0x380 + (r - 0x80)], 3000U);
+				}
+				if (!ret) {
+					ret = gn28l96_select_page(fd, 0x00U, 5000U);
+					(void)i2c_reg_read(fd, 0x51U, 0x6eU, &cur6e, 1U);
+					ret = i2c_write_reg_delay(fd, 0x51U, 0x6eU,
+								  (uint8_t)(cur6e | 0x40U), 3000U);
+					if (!ret) {
+						usleep(200000U);
+						ret = i2c_write_reg_delay(fd, 0x51U, 0x6eU,
+									  (uint8_t)(cur6e & ~0x40U), 3000U);
+					}
+				}
+			}
+			if (!ret && !gn28l97_luts_match(fd, blob)) {
+				fprintf(stderr, "zte-ponctl: GN28L97 Bias/APD LUT readback mismatch\n");
+				ret = -EIO;
+			}
 		}
 		if (!ret)
 			ret = gn28l96_select_page(fd, 0x81U, 5000U);
@@ -1481,17 +1526,10 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 		if (!ret)
 			ret = gn28l96_select_page(fd, 0x00U, 5000U);
 		if (!ret) {
-			if (is_gn28l97) {
-				uint8_t password[] = { 0x7bU, 0xffU, 0xffU, 0xffU, 0xffU };
-
-				ret = i2c_write_delay(fd, 0x51U, password,
-						      sizeof(password), 3000U);
-			} else {
-				for (r = 0x7b; r <= 0x7e && !ret; r++)
-					ret = i2c_write_reg_delay(fd, 0x51U,
-								  (uint8_t)r,
-								  0xffU, 3000U);
-			}
+			for (r = 0x7b; r <= 0x7e && !ret; r++)
+				ret = i2c_write_reg_delay(fd, 0x51U,
+							  (uint8_t)r,
+							  0xffU, 3000U);
 		}
 		if (!ret)
 			ret = gn28l96_select_page(fd, 0x81U, 10000U);

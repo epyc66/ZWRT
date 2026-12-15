@@ -1674,7 +1674,23 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	}
 
 	if (bin_mode) {
-		int brc = zte_ponctl_calibrate_bin_run(bin_blob, bus_arg, force, NULL);
+		struct zte_pon_bin_calib_res bres;
+		const char *base = strrchr(bin_blob, '/');
+		uint8_t rm_pm = detect_requested_pon_mode();
+		const char *rm = zte_mode_is_epon(rm_pm) ? "epon" :
+				 (rm_pm == ZTE_PON_MODE_GPON ? "gpon" : "xgpon");
+		int brc;
+
+		memset(&bres, 0, sizeof(bres));
+		brc = zte_ponctl_calibrate_bin_run(bin_blob, bus_arg, force, &bres);
+		base = base ? base + 1 : bin_blob;
+		write_calib_state_file(brc ? "failed" :
+				       (bres.already_calibrated ? "already_calibrated" : "applied"),
+				       bres.chip[0] ? bres.chip : "unknown", "bin",
+				       "manual", "bin", base, rm, false,
+				       bus_arg < 0 ? 0 : bus_arg,
+				       brc ? 0U : bres.wrote,
+				       bres.apd_head, bres.a2_60, false);
 		zte_pon_calib_lock_release(lock_dir, lock_owned);
 		return brc;
 	}
